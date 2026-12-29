@@ -8,16 +8,33 @@ export type Candidate = Target & {
   pid: number; label: string; project: string; state: string;
 };
 
+type Foreground = {
+  pid: number; cwd: string; name: string; script?: string; invoked_path?: string; path?: string;
+};
+type ProgramStatus = { state: string; app?: string; effective_app?: string };
+
+const excluded = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu',
+  'pwsh', 'powershell', 'login', 'ssh', 'mosh', 'tmux', 'screen', 'tq']);
+
+export function describeProgram(fg: Foreground, records: ProgramStatus[]) {
+  const executable = basename(fg.invoked_path || fg.path || fg.name);
+  const name = basename(fg.script || executable).replace(/\.[cm]?js$/, '');
+  if ([fg.name, executable, name].some(part => excluded.has(part))) return;
+  const reported = records.find(r => r.app || r.effective_app);
+  const agent = reported?.app || reported?.effective_app || name;
+  if (!agent || excluded.has(agent)) return;
+  const state = records.find(r => !['idle', 'done'].includes(r.state))?.state
+    || (records.length ? 'idle' : 'unknown');
+  return { agent, state };
+}
+
 async function inspect(target: Target, label: string): Promise<Candidate | undefined> {
   const call = (method: string) => query('block', 'call', '-s', target.session, '-b', target.block, method);
   const fg = (await call('process')).foreground;
   if (!fg?.pid || !fg.cwd) return;
-  const name = basename(fg.script || fg.invoked_path || fg.path || fg.name).replace(/\.js$/, '');
-  const agent = ['codex', 'claude'].includes(name) ? name : fg.name;
-  if (!['codex', 'claude'].includes(agent)) return;
-  const records: {state: string}[] = (await call('program_status')).records;
-  const state = records.find(r => !['idle','done'].includes(r.state))?.state || (records.length ? 'idle' : 'unknown');
-  return { ...target, pid: fg.pid, project: project(fg.cwd), label: agent + ' / ' + label, state };
+  const program = describeProgram(fg, (await call('program_status')).records);
+  if (!program) return;
+  return { ...target, pid: fg.pid, project: project(fg.cwd), label: program.agent + ' / ' + label, state: program.state };
 }
 
 export async function discover(): Promise<Candidate[]> {
@@ -36,7 +53,9 @@ export async function discover(): Promise<Candidate[]> {
     } catch { /* Session closed during discovery. */ }
     return found;
   }));
-  return groups.flat();
+  // Put programs reporting status first. Keep other clients available for manual selection.
+  const candidates: Candidate[] = groups.flat();
+  return candidates.sort((a, b) => Number(a.state === 'unknown') - Number(b.state === 'unknown'));
 }
 
 export async function start(candidate: Candidate, pickup: db.Pickup) {

@@ -103,12 +103,12 @@ function renderPicker() {
   const rows = choosing ? candidates.map(pickerRow) : confirm
     ? [plain(c.label + '  ' + c.block.slice(-6) + '  /  ' + pickupNames[pickupIndex]), plain(c.project)]
     : ['Auto-pickup   Take the next task and repeat', 'Single task   Wait for one task, then stop', 'On demand     Wait for your assignment'];
-  ui.pullBtn.setContent('\n' + (choosing ? 'CONNECT AGENT   /   Local Rex' : confirm ? 'Is the agent prompt idle and empty?' : plain(c.label)));
-  ui.taskList.setItems(rows.length ? rows : ['No local Codex or Claude agents found in Rex']);
+  ui.pullBtn.setContent('\n' + (choosing ? 'CONNECT AGENT   /   Local Rex' : confirm ? 'Is this an agent with an empty, idle prompt?' : plain(c.label)));
+  ui.taskList.setItems(rows.length ? rows : ['No eligible programs in local Rex panes']);
   ui.taskList.select(choosing ? pickerIndex : confirm ? 0 : pickupIndex);
   ui.detailLine.setContent(plain(confirm ? 'Y sends queue instructions to this terminal. Esc cancels.'
     : choosing && c && selectedLink(c)?.pickup === 'demand' ? 'Assign: ' + (agentRows[agentIndex]?.name || 'Select a ready task first')
-    : c?.project || 'Open Codex or Claude in Rex, then refresh.'));
+    : c?.project || 'Start a terminal agent in Rex, then press R.'));
 }
 
 async function pickerKey(name: string) {

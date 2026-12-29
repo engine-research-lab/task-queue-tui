@@ -18,7 +18,7 @@ The task appears as **READY**. Pressing **a** from the main queue instead create
 
 ## 2. Connect an existing agent
 
-Press **c** from the queue or Agents. Choose a local Codex or Claude terminal in the same project and press **Enter**. Press **r** to refresh if it’s missing.
+Press **c** from the queue or Agents. Choose a local terminal agent such as omp, Pi, Codex or Claude in the same project and press **Enter**. Press **r** to refresh if it’s missing.
 
 | Mode | What happens |
 | --- | --- |
@@ -26,7 +26,7 @@ Press **c** from the queue or Agents. Choose a local Codex or Claude terminal in
 | Single task | Wait for one task and disconnect after submission. |
 | On demand | Wait for a specific assignment. In Agents select a READY task, press **c**, select the linked agent and press **a**. |
 
-Choose a mode and press **Enter**. Check that the selected agent is idle with an empty prompt, then press **y**. This sends one instruction to that terminal. **Unknown** means Rex has no readiness signal.
+Choose a mode and press **Enter**. Check that the selected agent is idle with an empty prompt, then press **y**. This sends one instruction to that terminal. **Unknown** means Rex has no readiness signal. The picker also lists other foreground programs. Confirm only an interactive agent that can run shell commands and follow the queue instructions.
 
 Press **c** to check progress. **Sent** means the agent hasn’t checked in yet. **Waiting** means it has polled the queue recently. If you see **check agent**, press **Enter** on the linked terminal to inspect it. The agent may need permission to run tq or its command may have timed out.
 
