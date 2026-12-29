@@ -7,6 +7,14 @@ npm install -g task-queue-tui
 tq
 ```
 
+## Existing agents in Rex
+
+Restart older tq processes first. Older versions do not recognize agent task statuses.
+
+[Follow the Rex workflow guide](docs/WORKFLOW.md) to queue a task, start pickup in an existing agent conversation and review the result.
+
+[Setup, recovery and limitations](docs/REX_HANDOFF.md)
+
 ## Preview
 
 ![task-queue-tui preview](docs/preview.svg)

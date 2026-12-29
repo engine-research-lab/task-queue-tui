@@ -27,6 +27,7 @@
     "bin",
     "src",
     "docs",
+    "rex",
     "tsconfig.json"
   ],
   "engines": {
@@ -39,10 +40,12 @@
   },
   "dependencies": {
     "blessed": "^0.1.81",
+    "proper-lockfile": "^4.1.2",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0"
   },
   "devDependencies": {
-    "@types/blessed": "^0.1.27"
+    "@types/blessed": "^0.1.27",
+    "@types/proper-lockfile": "^4.1.4"
   }
 }

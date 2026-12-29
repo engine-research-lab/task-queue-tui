@@ -1,3 +1,7 @@
+import { basename } from 'node:path';
+import { discover, start, type Candidate } from './connect';
+import { jump } from './rex';
+import { project } from './agents';
 import blessed from 'blessed';
 import type { Task } from './types';
 import { typeLabel, ENERGY_NAMES, ALL_ENERGY_LEVELS } from './types';
@@ -40,7 +44,113 @@ const initTheme = getTheme(initThemeName);
 let C: ThemeColors = initTheme.colors;
 let currentTheme = initTheme.name;
 
-type Mode = 'queue' | 'focus' | 'add' | 'edit' | 'history';
+type Mode = 'queue' | 'focus' | 'add' | 'edit' | 'history' | 'agents' | 'connect';
+let candidates: Candidate[] = [];
+let links: db.Link[] = [];
+let pickerIndex = 0;
+let pickerStep: 'choose' | 'pickup' | 'confirm' = 'choose';
+const pickups = ['auto', 'single', 'demand'] as const;
+const pickupNames = ['Auto-pickup', 'Single task', 'On demand'];
+let pickupIndex = 0;
+
+let scanning = false;
+let sending = false;
+async function scan() {
+  mode = 'connect';
+  scanning = true;
+  refresh();
+  try {
+    candidates = await discover();
+    links = db.connections();
+  } catch (error) { candidates = []; throw error; } finally { scanning = false; }
+  if (mode !== 'connect') return;
+  for (const link of links) {
+    if (!candidates.some(c => c.block === link.block))
+      candidates.push({...link, state: 'unavailable'});
+  }
+  pickerStep = 'choose';
+  pickerIndex = Math.min(pickerIndex, Math.max(0, candidates.length - 1));
+  mode = 'connect';
+}
+
+function selectedLink(c: Candidate) {
+  return links.find(l => l.block === c.block);
+}
+
+function pickerRow(c: Candidate) {
+  const link = selectedLink(c);
+  let status = c.state;
+  if (link) {
+    const running = agentRows.some(t => t.status === 'running' && t.rex?.block === c.block);
+    const state = link.pid !== c.pid || c.state === 'unavailable' ? 'unavailable'
+      : link.paused ? 'paused' : running ? 'running' : !link.seen ? 'sent'
+      : Date.now() - link.seen > 20000 ? 'check agent' : link.requested ? 'assigned' : 'waiting';
+    status = link.pickup + ' / ' + state;
+  }
+  return trunc(plain(status.padEnd(22) + c.label + '  ' + c.block.slice(-6) + '  ' + c.project), iw(4));
+}
+
+function renderPicker() {
+  if (scanning || sending) {
+    ui.pullBtn.setContent(scanning ? '\nFinding agents in Rex...' : '\nChecking agent and sending prompt...');
+    ui.taskList.setItems([]);
+    ui.detailLine.setContent('');
+    return;
+  }
+  const c = candidates[pickerIndex];
+  const choosing = pickerStep === 'choose';
+  const confirm = pickerStep === 'confirm';
+  const rows = choosing ? candidates.map(pickerRow) : confirm
+    ? [plain(c.label + '  ' + c.block.slice(-6) + '  /  ' + pickupNames[pickupIndex]), plain(c.project)]
+    : ['Auto-pickup   Take the next task and repeat', 'Single task   Wait for one task, then stop', 'On demand     Wait for your assignment'];
+  ui.pullBtn.setContent('\n' + (choosing ? 'CONNECT AGENT   /   Local Rex' : confirm ? 'Is the agent prompt idle and empty?' : plain(c.label)));
+  ui.taskList.setItems(rows.length ? rows : ['No local Codex or Claude agents found in Rex']);
+  ui.taskList.select(choosing ? pickerIndex : confirm ? 0 : pickupIndex);
+  ui.detailLine.setContent(plain(confirm ? 'Y sends queue instructions to this terminal. Esc cancels.'
+    : choosing && c && selectedLink(c)?.pickup === 'demand' ? 'Assign: ' + (agentRows[agentIndex]?.name || 'Select a ready task first')
+    : c?.project || 'Open Codex or Claude in Rex, then refresh.'));
+}
+
+async function pickerKey(name: string) {
+  const c = candidates[pickerIndex];
+  const link = c && selectedLink(c);
+  const delta = name === 'up' || name === 'k' ? -1 : name === 'down' || name === 'j' ? 1 : 0;
+  if (name === 'escape' || name === 'q') {
+    if (pickerStep === 'choose') mode = 'agents';
+    else pickerStep = 'choose';
+  } else if (pickerStep === 'confirm') {
+    if (name !== 'y') return;
+    pickerStep = 'choose';
+    sending = true;
+    refresh();
+    try { await start(c, pickups[pickupIndex]); }
+    finally { sending = false; }
+    mode = 'agents';
+    toast('Prompt sent. C to check pickup.');
+  } else if (pickerStep === 'pickup') {
+    pickupIndex = Math.max(0, Math.min(2, pickupIndex + delta));
+    if (name === 'enter') pickerStep = 'confirm';
+  } else if (delta) {
+    pickerIndex = Math.max(0, Math.min(candidates.length - 1, pickerIndex + delta));
+  } else if (name === 'r') await scan();
+  else if (link && (name === 'd' || name === 'p' || name === 'a')) {
+    if (name === 'a' && (c.state === 'unavailable' || c.pid !== link.pid)) throw Error('Reconnect the agent first');
+    db.control(link.token, name === 'd' ? 'disconnect' : name === 'p' ? 'pause' : 'assign', agentRows[agentIndex]?.id);
+    links = db.connections();
+    if (name === 'a') { mode = 'agents'; toast('Task reserved'); }
+  } else if (c && name === 'enter') {
+    if (link) { jump({rex: link}); return; }
+    if (!['idle','unknown'].includes(c.state)) throw Error('Agent unavailable. Refresh when idle.');
+    pickupIndex = 0;
+    pickerStep = 'pickup';
+  }
+}
+
+let agentRows: Task[] = [];
+let agentIndex = 0;
+let addingAgent = false;
+function plain(text: string) { return text.replace(/[{}\x00-\x1f\x7f]/g, ' '); }
+
 
 let mode: Mode = 'queue';
 let sel = 0, hsel = 0, editId: string | null = null, elapsed = 0;
@@ -53,7 +163,11 @@ let lastDeleted: Task | null = null;
 
 function p2(n: number) { return n < 10 ? '0' + n : '' + n; }
 function ft(s: number) { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60; return h > 0 ? `${p2(h)}:${p2(m)}:${p2(sec)}` : `${p2(m)}:${p2(sec)}`; }
-function ns() { return new Date().toLocaleTimeString('en-US', { hour12: false }); }
+let visible: Task[] = [];
+let revision: string | undefined;
+let pending: Task | undefined;
+const currentProject = project();
+function display(text: string) { return blessed.escape(text.replace(/[\x00-\x1f\x7f]/g, ' ')); }
 function cw() { return process.stdout.columns || 80; }
 function iw(inset: number) { return Math.max(20, cw() - inset); }
 function trunc(s: string, max: number) {
@@ -88,43 +202,41 @@ function oc() { return close(C.orange); }
 // ─── Content builders ──────────────────────────────────────
 
 function sc() {
-  const tasks = db.getQueued(), act = db.getActive(), st = db.getStats();
-  const n = tasks.length + (act ? 1 : 0);
   const width = iw(2);
-  const right = `TODAY:${st.today}  WEEK:${st.week}  ${ns()}`;
-  const parts = fitPair(`TASK QUEUE v2.0  ${n === 1 ? '1 TASK' : `${n} TASKS`}`, right, width);
+  const title = mode === 'agents' ? 'Agents' : mode === 'history' ? 'History' : 'Tasks';
+  const count = mode === 'agents' ? db.listAgents().length : visible.length;
+  const completed = db.getStats().today;
+  const right = completed ? completed + ' done today' : '';
+  const parts = fitPair(mode === 'history' ? title : title + '  ' + count, right, width);
   return `${pf()}${parts.left}${pc()}${parts.pad}${gf()}${parts.right}${gc()}`;
 }
 
 function sp() { return `${df()}${'-'.repeat(Math.max(0, cw()))}${dc()}`; }
 
 function pb() {
-  const q = db.getQueued();
-  if (q.length === 0) return '';
-  const left = '> PULL NEXT TASK';
-  const right = '[SPACE]';
-  const parts = fitPair(left, right, iw(4));
-  return `\n${pf()}${parts.left}${pc()}${parts.pad}${df()}${parts.right}${dc()}\n`;
+  if (!visible.length) return '';
+  return '\n' + gf() + (pending ? 'Send to agents?   Y Send   Esc Cancel' : 'Up next') + gc();
 }
 
 function tl(t: Task) {
-  const bar = ENERGY_NAMES[t.energy_level];
-  const parts = fitPair(t.name, bar, iw(4));
-  return `${parts.left}${parts.pad}${parts.right}`;
+  const label = t.project ? basename(t.project) : '';
+  const parts = fitPair(t.name, trunc(label, Math.floor(iw(4) / 3)), iw(4));
+  return display(parts.left + parts.pad + parts.right);
 }
 
 function hl(t: Task) {
   const completed = (t.completed_at ?? t.created_at).slice(0, 10);
   const parts = fitPair(t.name, completed, iw(4));
-  return `${parts.left}${parts.pad}${parts.right}`;
+  return display(parts.left + parts.pad + parts.right);
 }
 
 function dl() {
   if (mode === 'add') return '';
-  const q = db.getQueued();
-  if (q.length === 0 || sel >= q.length) return '';
-  const t = q[sel];
-  return `${gf()}TYPE:${typeLabel(t.task_type)}  ENERGY:${ENERGY_NAMES[t.energy_level]}${gc()}`;
+  const t = visible[sel];
+  if (!t) return '';
+  const hint = pending ? (pending.project || currentProject)
+    : (t.origin ? 'O Source   ' : '') + 'G Send to agents   ' + typeLabel(t.task_type) + ' · ' + t.energy_level;
+  return gf() + display(trunc(hint, iw(4))) + gc();
 }
 
 function hd() {
@@ -137,25 +249,31 @@ function hd() {
 
 function fc() {
   const width = iw(2);
-  const items = mode === 'focus'
+  const items = mode === 'connect'
+    ? pickerStep === 'choose' ? ['Enter Select', 'R Refresh', 'P Pause/Resume', 'A Assign', 'D Disconnect', 'Esc Back']
+      : pickerStep === 'confirm' ? ['Y Send', 'Esc Cancel'] : ['Up/Down', 'Enter Select', 'Esc Back']
+    : mode === 'agents'
+    ? ['C Connect', 'A Add', 'Enter Jump', 'F Approve', 'Q Back']
+    : mode === 'focus'
     ? ['[F]inish', '[R]eturn', '[SPACE] Swap', '[Q]uit focus']
     : mode === 'add'
-      ? ['[ENTER] Add', '[UP/DOWN] Energy', '[LEFT/RIGHT] Type', '[ESC] Cancel']
+      ? addingAgent ? ['Enter Queue', 'Esc Cancel'] : ['[ENTER] Add', '[UP/DOWN] Energy', '[LEFT/RIGHT] Type', '[ESC] Cancel']
       : mode === 'edit'
         ? ['[TAB] Field', '[LEFT/RIGHT] Change', '[ENTER] Save', '[ESC] Cancel']
         : mode === 'history'
           ? ['[UP/DOWN] History', '[H] Queue', '[Q] Queue', '[ESC] Queue']
-          : ['[A]dd', '[UP/DOWN]', '[E]dit', '[D]elete', '[U]ndo', '[H]istory', '[J/K] Reorder', '[SPACE] Pull', '[T]heme', '[Q]uit'];
+          : ['[X] Agents', '[A]dd', '[UP/DOWN]', '[E]dit', '[D]elete', '[U]ndo', '[H]istory', '[J/K] Reorder', '[SPACE] Pull', '[T]heme', '[Q]uit'];
   const full = items.join('  ');
   const compact = mode === 'queue'
-    ? 'A Add  E Edit  D Del  U Undo  H Hist  J/K Move  Space Pull  T Theme  Q Quit'
+    ? 'A Add  Enter Focus  X Agents  E Edit  D Delete  U Undo  H History  Q Quit'
     : full;
-  return `${gf()}${trunc(full.length <= width ? full : compact, width)}${gc()}`;
+  return `${gf()}${trunc(mode === 'queue' ? compact : full, width)}${gc()}`;
 }
 
 // ─── Add bar ───────────────────────────────────────────────
 
 function abc(): string {
+  if (addingAgent) return 'Agent task > ' + plain(an) + '_';
   const en = ALL_ENERGY_LEVELS[ae], ty = taskTypes[at];
   const cur = '_';
   const inputWidth = Math.max(10, iw(4) - 2);
@@ -194,7 +312,7 @@ function efc() {
   if (!editId) return '';
   const task = db.getTask(editId);
   if (!task) return '';
-  const nameValue = editName.length > 0 ? editName : '';
+  const nameValue = display(editName);
   const ns = ef === 0 ? `${pf()}${trunc(nameValue, iw(4) - 12)}_${pc()}` : `${df()}${trunc(nameValue, iw(4) - 12)}${dc()}`;
   const es = ef === 1 ? `${pf()}< ${ENERGY_NAMES[ALL_ENERGY_LEVELS[ee]]} >${pc()}` : `${df()}  ${ENERGY_NAMES[ALL_ENERGY_LEVELS[ee]]}  ${dc()}`;
   const ts = ef === 2 ? `${pf()}< ${typeLabel(taskTypes[et])} >${pc()}` : `${df()}  ${typeLabel(taskTypes[et])}  ${dc()}`;
@@ -242,6 +360,14 @@ function applyThemeStyles(): void {
 // ─── Refresh ───────────────────────────────────────────────
 
 function refresh() {
+  if (mode === 'queue' || mode === 'agents' || mode === 'history') revision = db.revision();
+  if (mode === 'queue' || mode === 'add') {
+    const id = visible[sel]?.id;
+    visible = db.getQueued();
+    const index = visible.findIndex(t => t.id === id);
+    sel = index < 0 ? Math.min(sel, Math.max(0, visible.length - 1)) : index;
+    if (pending && (pending.id !== visible[sel]?.id || pending.name !== visible[sel]?.name)) pending = undefined;
+  }
   ui.statusBar.setContent(sc());
   ui.sep1.setContent(sp());
   ui.sep2.setContent(sp());
@@ -252,13 +378,29 @@ function refresh() {
     if (!act) { mode = 'queue'; refresh(); return; }
     ui.queueBox.hide(); ui.editBox.hide(); ui.focusBox.show(); ui.pullBtn.setContent('');
     ui.focusHeader.setContent(fh(act));
-    ui.focusName.setContent(`${pf()}${trunc(act.name, iw(4))}${pc()}`);
+    ui.focusName.setContent(`${pf()}${display(trunc(act.name, iw(4)))}${pc()}`);
     ui.focusTimer.setContent(fti());
     ui.focusSteps.setContent(fs(act));
     ui.focusActions.setContent(fa());
   } else if (mode === 'edit') {
     ui.queueBox.hide(); ui.focusBox.hide(); ui.editBox.show(); ui.pullBtn.setContent('');
     ui.editBox.setContent(efc());
+  } else if (mode === 'connect') {
+    ui.focusBox.hide(); ui.editBox.hide(); ui.addBar.hide(); ui.queueBox.show();
+    (ui.queueBox as any).bottom = 4;
+    renderPicker();
+  } else if (mode === 'agents') {
+    ui.focusBox.hide(); ui.editBox.hide(); ui.addBar.hide(); ui.queueBox.show();
+    (ui.queueBox as any).bottom = 4;
+    const previous = agentRows[agentIndex]?.id;
+    agentRows = db.listAgents();
+    agentIndex = Math.max(0, agentRows.findIndex(t => t.id === previous));
+    ui.pullBtn.setContent('\nAGENTS   /   [A] Add to current project');
+    ui.taskList.setItems(agentRows.length ? agentRows.map(t =>
+      trunc(plain(t.status.toUpperCase().padEnd(9) + t.name), iw(4))) : ['No agent tasks']);
+    ui.taskList.select(agentIndex);
+    const row = agentRows[agentIndex];
+    ui.detailLine.setContent(row ? trunc(plain(row.id + '  ' + (row.result || row.project || '')), iw(4)) : '');
   } else if (mode === 'history') {
     ui.focusBox.hide(); ui.editBox.hide(); ui.addBar.hide();
     (ui.queueBox as any).bottom = 4;
@@ -281,7 +423,7 @@ function refresh() {
     ui.addBar.show();
     ui.addBar.setContent(abc());
     ui.detailLine.setContent('');
-    const q = db.getQueued();
+    const q = visible;
     if (q.length === 0) {
       ui.taskList.setItems([
         `${df()}Add your first task below.${dc()}`,
@@ -298,12 +440,10 @@ function refresh() {
     ui.queueBox.show(); ui.pullBtn.setContent(pb());
     ui.detailLine.setContent(dl());
 
-    const q = db.getQueued();
+    const q = visible;
     if (q.length === 0) {
       ui.taskList.setItems([
-        `${pf()}Welcome to tq.${pc()}`,
-        `${df()}Press A to add your first task.${dc()}`,
-        `${df()}When it is ready, press SPACE to pull it into focus.${dc()}`,
+        `${gf()}No tasks. Press A to add one.${gc()}`,
       ]);
     } else {
       if (sel >= q.length) sel = Math.max(0, q.length - 1);
@@ -315,7 +455,7 @@ function refresh() {
 }
 
 function toast(msg: string) {
-  ui.statusLine.setContent(`${pf()}${msg.padEnd(cw() - 4)}${pc()}`);
+  ui.statusLine.setContent(`${pf()}${display(trunc(msg, iw(4)))}${pc()}`);
   if (toaster) clearTimeout(toaster);
   toaster = setTimeout(() => { ui.statusLine.setContent(''); ui.screen.render(); }, 2500);
   ui.screen.render();
@@ -399,21 +539,65 @@ export function buildUI() {
 
   // ── Keyboard ────────────────────────────────────────
 
-  screen.on('keypress', (ch: string, key: any) => {
+  screen.on('keypress', async (ch: string, key: any) => {
     if (!key) return;
     const { name, shift } = key;
 
+    if (sending) return;
+    if (scanning && mode === 'connect') {
+      if (name === 'escape' || name === 'q') { mode = 'agents'; refresh(); }
+      return;
+    }
+    if (mode === 'queue' && pending) {
+      const task = pending;
+      pending = undefined;
+      if (name === 'y') {
+        const sent = db.delegate(task.id, task.project || currentProject, task.name);
+        if (sent) {
+          mode = 'agents';
+          agentRows = [sent]; agentIndex = 0;
+        } else toast('Task changed. Try again.');
+      }
+      refresh(); return;
+    }
     // Global theme toggle
     if (name === 't' && shift && mode !== 'add' && mode !== 'edit') {
       cycleTheme();
       return;
     }
 
+    if (mode === 'connect' || ((mode === 'agents' || mode === 'queue') && name === 'c')) {
+      try {
+        if (mode === 'connect') await pickerKey(name);
+        else { agentRows = db.listAgents(); pickerIndex = 0; if (!scanning) await scan(); }
+      } catch (error) {
+        toast(plain(error instanceof Error && !error.message.includes('Command failed') ? error.message : 'Rex unavailable. Check your local server.'));
+      }
+      refresh(); return;
+    }
+    if (mode === 'agents') {
+      const row = agentRows[agentIndex];
+      if (name === 'escape' || name === 'q' || name === 'x') { goQueue(); return; }
+      if (name === 'a') { addingAgent = true; mode = 'add'; an = ''; refresh(); return; }
+      if ((name === 'up' || name === 'k') && agentIndex > 0) agentIndex--;
+      if ((name === 'down' || name === 'j') && agentIndex + 1 < agentRows.length) agentIndex++;
+      try {
+        if (name === 'enter') jump(row);
+        if (name === 'f' && row?.status === 'review') db.transition(row.id, 'approve');
+      } catch { toast('Cannot open or update assignment'); }
+      refresh(); return;
+    }
+    if (mode === 'add' && addingAgent) {
+      if (name === 'escape' || name === 'enter') {
+        if (name === 'enter' && an.trim()) db.enqueueAgent(an.trim(), project());
+        addingAgent = false; an = ''; mode = 'agents'; refresh(); return;
+      }
+    }
     if (mode === 'add') {
       if (name === 'escape') { goQueue(); return; }
       if (name === 'enter') {
         if (!an.trim()) { toast('Task name required'); return; }
-        db.addTask(an.trim(), ALL_ENERGY_LEVELS[ae], taskTypes[at]);
+        db.addTask(an.trim(), ALL_ENERGY_LEVELS[ae], taskTypes[at], { project: currentProject });
         an = ''; toast('Task added'); goQueue(); return;
       }
       if (name === 'up') { ae = (ae + 1) % 3; refresh(); return; }
@@ -431,8 +615,8 @@ export function buildUI() {
         if (!editId) return;
         const trimmedName = editName.trim();
         if (!trimmedName) { toast('Task name required'); return; }
-        db.updateTask(editId, { name: trimmedName, energy_level: ALL_ENERGY_LEVELS[ee], task_type: taskTypes[et] });
-        editId = null; editName = ''; toast('Task updated'); goQueue(); return;
+        const updated = db.updateTask(editId, { name: trimmedName, energy_level: ALL_ENERGY_LEVELS[ee], task_type: taskTypes[et] });
+        editId = null; editName = ''; toast(updated ? 'Task updated' : 'Task moved or deleted. Edit skipped.'); goQueue(); return;
       }
       if (name === 'tab') { ef = (ef + 1) % 3; refresh(); return; }
       if (ef === 0) {
@@ -468,20 +652,27 @@ export function buildUI() {
       return;
     }
 
+    if (name === 'x') { mode = 'agents'; refresh(); return; }
+    const selected = visible[sel];
+    if (name === 'g' && selected) { pending = selected; refresh(); return; }
+    if (name === 'o' && selected?.origin) {
+      try { jump({rex: selected.origin}); } catch { toast('Source terminal unavailable'); }
+      return;
+    }
     // Queue mode
     if (name === 'k' && shift) {
-      const q = db.getQueued();
-      if (q.length > 0 && sel < q.length && db.reorderTask(q[sel].id, 'up')) { if (sel > 0) sel--; refresh(); }
+      const q = visible;
+      if (q.length > 0 && sel < q.length && db.reorderTask(q[sel].id, 'up')) { refresh(); }
       return;
     }
     if (name === 'j' && shift) {
-      const q = db.getQueued();
-      if (q.length > 0 && sel < q.length && db.reorderTask(q[sel].id, 'down')) { if (sel < db.getQueued().length - 1) sel++; refresh(); }
+      const q = visible;
+      if (q.length > 0 && sel < q.length && db.reorderTask(q[sel].id, 'down')) { refresh(); }
       return;
     }
     if (name === 'up' || (name === 'k' && !shift)) { if (sel > 0) { sel--; ui.taskList.select(sel); refresh(); } return; }
-    if (name === 'down' || (name === 'j' && !shift)) { if (sel < db.getQueued().length - 1) { sel++; ui.taskList.select(sel); refresh(); } return; }
-    if (name === 'space' || name === 'enter') { const p = db.pullNext(); if (p) { toast(`Pulled: ${p.name}`); goFocus(); } else toast('No tasks to pull'); return; }
+    if (name === 'down' || (name === 'j' && !shift)) { if (sel < visible.length - 1) { sel++; ui.taskList.select(sel); refresh(); } return; }
+    if (name === 'space' || name === 'enter') { const p = db.pullNext(name === 'enter' ? selected?.id : undefined); if (p) { toast(`Pulled: ${p.name}`); goFocus(); } else toast('No tasks to pull'); return; }
     if (name === 'a') { mode = 'add'; ae = 1; at = Math.min(DEFAULT_TYPE_INDEX, taskTypes.length - 1); an = ''; refresh(); return; }
     if (name === 'h') { mode = 'history'; hsel = 0; refresh(); return; }
     if (name === 'u') {
@@ -492,7 +683,7 @@ export function buildUI() {
       return;
     }
     if (name === 'e') {
-      const q = db.getQueued();
+      const q = visible;
       if (q.length === 0 || sel >= q.length) return;
       const t = q[sel]; editId = t.id; ef = 0;
       editName = t.name;
@@ -502,16 +693,27 @@ export function buildUI() {
       mode = 'edit'; refresh(); return;
     }
     if (name === 'd') {
-      const q = db.getQueued();
+      const q = visible;
       if (q.length === 0 || sel >= q.length) return;
+      if (!db.deleteTask(q[sel].id)) {
+        toast('Task moved or deleted. Delete skipped.'); refresh(); return;
+      }
       lastDeleted = { ...q[sel], sub_steps: [...q[sel].sub_steps] };
-      db.deleteTask(q[sel].id); toast('Deleted. Press U to undo');
+      toast('Deleted. Press U to undo');
       if (sel >= db.getQueued().length) sel = Math.max(0, db.getQueued().length - 1);
       refresh(); return;
     }
     if (name === 'q') { process.exit(0); }
   });
 
+  const poll = setInterval(() => {
+    if (['queue','history','agents'].includes(mode) && revision !== db.revision()) refresh();
+    if (mode === 'connect' && !scanning && !sending && pickerStep === 'choose') {
+      links = db.connections();
+      refresh();
+    }
+  }, 450);
+  screen.on('destroy', () => clearInterval(poll));
   screen.on('resize', () => refresh());
   return { screen };
 }

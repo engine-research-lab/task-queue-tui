@@ -2,11 +2,15 @@
 export type EnergyLevel = 'low' | 'medium' | 'high';
 
 /** Task status in the queue lifecycle */
-export type TaskStatus = 'queued' | 'active' | 'completed';
+export type TaskStatus = 'queued' | 'active' | 'completed' | 'ready' | 'running' | 'review';
 
 /** A single task item */
 export interface Task {
   id: string;
+  project?: string;
+  origin?: { session: string; block: string; cwd: string };
+  rex?: { session: string; block: string };
+  result?: string;
   name: string;
   energy_level: EnergyLevel;
   task_type: string;

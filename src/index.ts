@@ -5,8 +5,9 @@
  * Run: npx tsx src/index.ts
  */
 
+import { buildUI } from './ui';
 import * as fs from 'node:fs';
-import { buildUI } from './ui.js';
+
 
 const args = process.argv.slice(2);
 
@@ -27,6 +28,14 @@ A minimal terminal task queue for doing one task at a time.
 Usage:
   tq [options]
 
+  tq capture "task"             Save a personal task in this project
+  tq add "task"                 Queue agent work for this repository
+  tq list                       List agent work across projects
+  tq claim [--wait]             Claim work from an existing Rex block
+  tq submit ID "summary"        Send work for review
+  tq jump ID                    Focus assigned Rex block
+  tq approve ID | requeue ID    Complete or release work
+
 Options:
   --theme=<grey|amber|slate>       Set color theme
   --types=<a,b,c>                  Set custom task types
@@ -35,20 +44,27 @@ Options:
 
 Inside the TUI:
   A Add    E Edit    D Delete    U Undo delete
+  X Agents    C Connect existing Rex agent
   H History    T Theme    Space Pull    Q Quit
 `;
 }
 
-if (args.includes('--help') || args.includes('-h')) {
+if (['--help', '-h'].includes(args[0])) {
   console.log(help());
   process.exit(0);
 }
 
-if (args.includes('--version') || args.includes('-v')) {
+if (['--version', '-v'].includes(args[0])) {
   console.log(version());
   process.exit(0);
 }
 
-// Build and start the TUI
-const ui = buildUI();
-ui.screen.render();
+import { command } from './agents';
+if (args.length && !args[0].startsWith('-')) {
+  command(args).then(result => console.log(JSON.stringify(result))).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+} else {
+  buildUI().screen.render();
+}
